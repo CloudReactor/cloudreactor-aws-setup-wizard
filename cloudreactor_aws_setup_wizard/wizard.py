@@ -957,6 +957,38 @@ The access key and secret key are not sent to CloudReactor.
             if self.stack_id_to_update:
                 logging.debug(f"{self.deployment_environment=}")
 
+                # If the stack already exists with the ROLLBACK_COMPLETE state,
+                # delete it first.
+                stack_status = self.get_stack_status(
+                    self.stack_id_to_update, cf_client
+                )
+
+                if stack_status == "ROLLBACK_COMPLETE":
+                    rv = questionary.confirm(
+                        f"Stack '{self.stack_name}' is in ROLLBACK_COMPLETE state and can not be updated. Delete it and create a new one instead?"
+                    ).ask()
+
+                    if rv is None or not rv:
+                        print("Not deleting the stack. Returning to the menu.")
+                        return None
+
+                    print(f"Deleting stack '{self.stack_name}' ...")
+
+                    if not self.delete_stack(self.stack_id_to_update, cf_client):
+                        print("Can't delete the stack. Returning to the menu.\n")
+                        return None
+
+                    if not self.wait_for_stack_deletion(
+                        self.stack_id_to_update, self.stack_name, cf_client
+                    ):
+                        print(
+                            f"CloudFormation stack '{self.stack_name}' was not deleted in time. Returning to the menu.\n"
+                        )
+                        return None
+
+                    self.stack_id_to_update = None
+
+            if self.stack_id_to_update:
                 resp = cf_client.update_stack(
                     StackName=self.stack_id_to_update,
                     TemplateURL=template_url,
@@ -985,6 +1017,7 @@ The access key and secret key are not sent to CloudReactor.
             else:
                 self.external_id = self.generate_random_key()
                 self.workflow_starter_access_key = self.generate_random_key()
+                self.stack_upload_finished_at = None
                 resp = cf_client.create_stack(
                     StackName=self.stack_name,
                     TemplateURL=template_url,
@@ -1047,7 +1080,7 @@ The access key and secret key are not sent to CloudReactor.
         )
         return self.uploaded_stack_id
 
-    def wait_for_role_stack_upload(self, cf_client=None):
+    def wait_for_role_stack_upload(self, cf_client=None) -> Optional[bool]:
         if not self.uploaded_stack_id:
             logging.error(
                 "wait_for_role_stack_upload() called but, but no stack ID was saved."
@@ -1124,7 +1157,14 @@ The access key and secret key are not sent to CloudReactor.
             print(
                 f"The CloudReactor permissions stack upload failed with status '{self.stack_upload_status}' and status reason '{self.stack_upload_status_reason}'."
             )
-            return None
+
+            # The upload failed, so the stack is not usable. The role
+            # permissions stack name step must not be marked as complete: clear
+            # the chosen stack name and the rest of the upload state so the
+            # wizard re-prompts the user to (re)create the stack.
+            self.clear_stack_upload_state()
+
+            return False
 
     def wait_for_vpc_stack_upload(
         self, vpc_stack_id: str, vpc_stack_name: str, cf_client
@@ -1180,6 +1220,60 @@ The access key and secret key are not sent to CloudReactor.
                 f"The VPC stack upload failed with status '{stack_upload_status}' and status reason '{stack_upload_status_reason}'."
             )
             return None
+
+    def get_stack_status(self, stack_id_or_name: str, cf_client) -> Optional[str]:
+        resp = None
+        try:
+            resp = cf_client.describe_stacks(StackName=stack_id_or_name)
+        except Exception:
+            logging.warning("Failed to describe CloudFormation stack", exc_info=True)
+            return None
+
+        stacks = resp.get("Stacks") or []
+
+        if not stacks:
+            return None
+
+        return stacks[0].get("StackStatus")
+
+    def wait_for_stack_deletion(
+        self, stack_id: str, stack_name: str, cf_client
+    ) -> bool:
+        max_attempts = 180  # about 30 minutes at 10 second intervals
+        attempts = 0
+
+        while attempts < max_attempts:
+            attempts += 1
+
+            resp = None
+            try:
+                resp = cf_client.describe_stacks(StackName=stack_id)
+            except Exception:
+                # Stack no longer exists
+                return True
+
+            stacks = resp.get("Stacks") or []
+
+            if not stacks:
+                return True
+
+            status = stacks[0].get("StackStatus")
+
+            if status == "DELETE_COMPLETE":
+                return True
+
+            if status == "DELETE_FAILED":
+                return False
+
+            print(
+                f"CloudFormation stack '{stack_name}' is being deleted (status: {status}). Waiting 10 seconds before checking again ..."
+            )
+            time.sleep(10)
+
+        print(
+            f"Timed out waiting for CloudFormation stack '{stack_name}' to be deleted.\n"
+        )
+        return False
 
     def wait_for_stack_upload(
         self, stack_id: str, stack_name: str, cf_client
