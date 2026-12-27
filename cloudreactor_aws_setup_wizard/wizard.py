@@ -12,7 +12,7 @@ import boto3
 import jsonpickle
 import questionary
 import yaml
-from botocore.exceptions import ClientError
+from botocore.exceptions import ClientError, NoCredentialsError
 from jinja2 import Environment, PackageLoader
 from questionary import Choice
 
@@ -797,6 +797,13 @@ The access key and secret key are not sent to CloudReactor.
             print(
                 f"Your AWS credentials for AWS account {self.aws_account_id} are valid.\n"
             )
+        except NoCredentialsError:
+            print(
+                "No AWS credentials were found. To use a saved profile, check "
+                "that the wizard can access ~/.aws and that AWS_PROFILE selects "
+                "the intended profile. In Docker, mount ~/.aws at /root/.aws.\n"
+            )
+            self.aws_account_id = None
         except Exception:
             logging.warning("Failed to get caller identity from AWS", exc_info=True)
             print(
